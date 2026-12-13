@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import Link from "next/link";
 
 const GENRES = ["Action", "Adventure", "RPG", "Strategy", "Simulation", "Sports", "Racing", "Indie", "Casual", "Massively Multiplayer"];
@@ -29,6 +29,8 @@ export default function Browser({ mode }) {
   const [favItems, setFavItems] = useState([]);
   const [tab, setTab] = useState("all");
   const [err, setErr] = useState("");
+  const [note, setNote] = useState("");
+  const fb = useRef(false);
 
   useEffect(() => {
     fetch("/api/list").then((r) => r.json()).then((d) => { setFav(d.list || []); if (d.error) setErr(d.error); });
@@ -58,10 +60,10 @@ export default function Browser({ mode }) {
   const load = useCallback(async (p, reset) => {
     setLoading(true);
     try {
-      const params = new URLSearchParams({ min, max, sort, dir, q, mode, genre, page: p });
+      const params = new URLSearchParams({ min, max, sort, dir, q, mode, genre, page: p, ...(p > 0 && fb.current ? { fb: 1 } : {}) });
       const r = await fetch(`/api/deals?${params}`);
       const d = await r.json();
-      setErr(d.error || "");
+      setErr(d.error || ""); setNote(d.note || ""); fb.current = !!d.fb;
       setItems((prev) => (reset ? d.items : [...prev, ...d.items]));
       setMore(!!d.more); setPage(d.next ?? p + 1); setTotal(d.total ?? null);
       const ids = d.items.map((i) => i.id).slice(0, 60).join(",");
@@ -121,6 +123,7 @@ export default function Browser({ mode }) {
         </div>
       </section>
 
+      {note && <p className="count">ℹ️ {note}</p>}
       {err && <p className="count" style={{ color: "#ff7b72" }}>⚠️ {err}</p>}
       <p className="count">
         <b>{shown.length}</b> résultat{shown.length > 1 ? "s" : ""}{more && tab === "all" ? " (charger plus pour en voir d'autres)" : ""}
@@ -130,7 +133,7 @@ export default function Browser({ mode }) {
       <div className="grid">
         {shown.map((g) => (
           <article key={g.id} className="card">
-            <img src={g.thumb} alt={g.title} loading="lazy" />
+            <img src={g.thumb} alt={g.title} loading="lazy" onError={(e) => { const el = e.currentTarget; if (g.thumb2 && el.src !== g.thumb2) el.src = g.thumb2; else el.style.visibility = "hidden"; }} />
             <div className="body">
               <h3>{g.title}</h3>
               <small>{(genres[g.id] || []).join(" · ")}</small>

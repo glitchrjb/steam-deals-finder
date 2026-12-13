@@ -4,13 +4,14 @@ const H = { "User-Agent": "Mozilla/5.0 (steam-deals)", Accept: "application/json
 const thumb = (id) => `https://cdn.cloudflare.steamstatic.com/steam/apps/${id}/header.jpg`;
 const fromCS = (d) => ({
   id: String(d.steamAppID), title: d.title, savings: Math.round(Number(d.savings)),
-  sale: d.salePrice, normal: d.normalPrice, rating: Number(d.steamRatingPercent) || 0, thumb: thumb(d.steamAppID),
+  sale: d.salePrice, normal: d.normalPrice, rating: Number(d.steamRatingPercent) || 0, thumb: thumb(d.steamAppID), thumb2: d.thumb,
 });
 
 async function getJson(url) {
   const r = await fetch(url, { headers: H, cache: "no-store" });
   const t = await r.text();
-  try { return JSON.parse(t); } catch { throw new Error(`${new URL(url).host} a répondu ${r.status}: ${t.slice(0, 80)}`); }
+  if (!r.ok && !t.trim().startsWith("{") && !t.trim().startsWith("[")) throw new Error(`${new URL(url).host} a répondu ${r.status}: ${t.slice(0, 120)}`);
+  try { return JSON.parse(t); } catch { throw new Error(`${new URL(url).host} a répondu ${r.status}: ${t.slice(0, 120)}`); }
 }
 
 // Recherche directe sur le magasin Steam (jeux en promo ou non)
@@ -33,14 +34,14 @@ const priceNum = (t) => { if (!t) return null; if (/free/i.test(t)) return 0; co
 
 // Lit les lignes HTML de la page de recherche Steam
 function parseRows(html) {
-  const out = [], re = /data-ds-appid="(\d+)[^"]*"[\s\S]*?<span class="title">([\s\S]*?)<\/span>([\s\S]*?)<\/a>/g;
+  const out = [], re = /data-ds-appid="(\d+)[^"]*"([\s\S]*?)<span class="title">([\s\S]*?)<\/span>([\s\S]*?)<\/a>/g;
   let m;
   while ((m = re.exec(html))) {
-    const blk = m[3];
+    const blk = m[4], img = /<img[^>]+src="([^"]+)"/.exec(m[2]);
     const pct = /discount_pct">-?(\d+)%/.exec(blk), orig = /discount_original_price">([^<]*)</.exec(blk), fin = /discount_final_price[^"]*">([^<]*)</.exec(blk);
     const final = priceNum(fin?.[1]), normal = orig ? priceNum(orig[1]) : final;
     out.push({
-      id: m[1], title: dec(m[2]), savings: pct ? Number(pct[1]) : 0,
+      id: m[1], title: dec(m[3]), thumb2: img?.[1], savings: pct ? Number(pct[1]) : 0,
       sale: final == null ? null : final.toFixed(2), normal: normal == null ? null : normal.toFixed(2), rating: 0, thumb: thumb(m[1]),
     });
   }
@@ -56,7 +57,7 @@ async function steamBrowse({ mode, q, min, max, sort, dir, genre, start }) {
   if (TAGS[genre]) p.set("tags", TAGS[genre]);
   if (mode === "freepromo") { p.set("specials", 1); p.set("maxprice", "free"); }
   else if (mode === "free") p.set("maxprice", "free");
-  else { if (min > 0) p.set("specials", 1); if (max < 100) p.set("maxprice", max); }
+  else { if (min > 0 || mode === "promo") p.set("specials", 1); if (max < 100) p.set("maxprice", max); }
 
   let cursor = start, total = Infinity, steps = 0;
   const seen = new Map();
@@ -79,6 +80,13 @@ async function steamBrowse({ mode, q, min, max, sort, dir, genre, start }) {
   return { items, more: cursor < total, next: cursor, total };
 }
 
+async function steamApp(id) {
+  const j = await getJson(`https://store.steampowered.com/api/appdetails?appids=${id}&filters=basic,price_overview&cc=us&l=english`);
+  const d = j?.[id]?.data; if (!d) return null;
+  const po = d.price_overview;
+  return { id: String(id), title: d.name, savings: po?.discount_percent || 0, sale: po ? (po.final / 100).toFixed(2) : "0.00", normal: po ? (po.initial / 100).toFixed(2) : "0.00", rating: 0, thumb: thumb(id) };
+}
+
 const KEY = { Savings: "savings", Price: "sale", Title: "title", Reviews: "rating", Metacritic: "rating" };
 
 export async function GET(req) {
@@ -87,8 +95,8 @@ export async function GET(req) {
     if (sp.get("ids")) { // onglet "Ma liste"
       const ids = sp.get("ids").split(",").filter(Boolean).slice(0, 60);
       const res = await Promise.all(ids.map(async (id) => {
-        try { const d = await getJson(`https://www.cheapshark.com/api/1.0/deals?storeID=1&steamAppID=${id}`); return d[0] ? fromCS(d[0]) : null; }
-        catch { return null; }
+        try { const d = await getJson(`https://www.cheapshark.com/api/1.0/deals?storeID=1&steamAppID=${id}`); if (Array.isArray(d) && d[0]) return fromCS(d[0]); } catch {}
+        try { return await steamApp(id); } catch { return null; }
       }));
       return NextResponse.json({ items: res.filter(Boolean), more: false });
     }
@@ -125,8 +133,16 @@ export async function GET(req) {
 
     // ---- MODE PARCOURIR : jeux en promo (triés par CheapShark) ----
     const url = `https://www.cheapshark.com/api/1.0/deals?storeID=1&onSale=1&pageSize=60&pageNumber=${page}&sortBy=${sort}&desc=${dir === "desc" ? 1 : 0}${noLimit ? "" : `&upperPrice=${max}`}`;
-    const data = await getJson(url);
-    if (!Array.isArray(data)) throw new Error("Réponse inattendue de CheapShark");
+    const steamFallback = async (why) => {
+      const r = await steamBrowse({ mode: "promo", q: "", min, max, sort, dir, genre: sp.get("genre") || "", start: sp.get("fb") ? page : 0 });
+      return NextResponse.json({ ...r, fb: true, note: `Source de secours Steam (CheapShark indisponible : ${why}). Le tri par réduction ne s'applique qu'aux jeux déjà chargés.` });
+    };
+    if (sp.get("fb")) return await steamFallback("déjà basculé");
+    let data;
+    try {
+      data = await getJson(url);
+      if (!Array.isArray(data)) throw new Error(JSON.stringify(data).slice(0, 120));
+    } catch (e) { return await steamFallback(e.message); }
     const items = data.filter((d) => d.steamAppID && Number(d.savings) >= min).map(fromCS);
     const last = data[data.length - 1];
     // Quand on trie par réduction décroissante, on s'arrête dès qu'on passe sous le minimum
