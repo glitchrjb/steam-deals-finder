@@ -10,6 +10,7 @@ const CARDS = [
 export default function Home() {
   return (
     <main>
+      <h1>hello</h1>
       <h1>🎮 Steam Deals</h1>
       <div className="grid">
         {CARDS.map(([href, icon, title, text]) => (
